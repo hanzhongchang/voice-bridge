@@ -5,9 +5,9 @@
     "language": "auto",
     "warm": true,
     "maxBodyBytes": 16777216,
-    "model": "C:\\Users\\Administrator\\.dsh\\speech-to-text\\sensevoice\\models\\sensevoice-onnx\\model.int8.onnx",
-    "tokens": "C:\\Users\\Administrator\\.dsh\\speech-to-text\\sensevoice\\models\\sensevoice-onnx\\tokens.txt",
-    "vad": "C:\\Users\\Administrator\\.dsh\\speech-to-text\\sensevoice\\models\\silero\\silero_vad.onnx"
+    "model": "models/sensevoice-onnx/model.int8.onnx",
+    "tokens": "models/sensevoice-onnx/tokens.txt",
+    "vad": "models/silero/silero_vad.onnx"
   },
   "hotkey": {
     "enabled": true,

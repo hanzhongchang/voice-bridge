@@ -13,12 +13,21 @@
 
 const http = require('node:http');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { Transcriber, normalizeLanguage } = require('./inference.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const VERSION = '1.0.0';
+
+const LOG_DIR = path.join(ROOT, 'logs');
+const TRANSCRIPT_LOG = path.join(LOG_DIR, 'transcripts.jsonl');
+const TRANSCRIPT_LOG_LIMIT = 4 * 1024 * 1024;
+
+/** Model paths may be absolute or relative to the project root. */
+function resolvePath(value, fallback) {
+  const target = value || fallback;
+  return path.isAbsolute(target) ? target : path.resolve(ROOT, target);
+}
 
 function loadConfig() {
   const file = path.join(ROOT, 'config.json');
@@ -27,15 +36,14 @@ function loadConfig() {
     if (error.code !== 'ENOENT') throw new Error(`Cannot read ${file}: ${error.message}`);
   }
   const server = raw.server || {};
-  const home = process.env.USERPROFILE || os.homedir();
-  const models = path.join(home, '.dsh', 'speech-to-text', 'sensevoice', 'models');
+  const models = path.join(ROOT, 'models');
   return {
     port: Number(server.port || 17391),
     host: '127.0.0.1',
     maxBodyBytes: Number(server.maxBodyBytes || 16 * 1024 * 1024),
-    model: server.model || path.join(models, 'sensevoice-onnx', 'model.int8.onnx'),
-    tokens: server.tokens || path.join(models, 'sensevoice-onnx', 'tokens.txt'),
-    vad: server.vad || path.join(models, 'silero', 'silero_vad.onnx'),
+    model: resolvePath(server.model, path.join(models, 'sensevoice-onnx', 'model.int8.onnx')),
+    tokens: resolvePath(server.tokens, path.join(models, 'sensevoice-onnx', 'tokens.txt')),
+    vad: resolvePath(server.vad, path.join(models, 'silero', 'silero_vad.onnx')),
     threads: Number(server.threads || 2),
     language: normalizeLanguage(server.language || 'auto'),
     warm: server.warm !== false,
@@ -63,7 +71,22 @@ function warmUp() {
 function log(message) {
   const line = `[${new Date().toISOString()}] ${message}\n`;
   process.stdout.write(line);
-  try { fs.appendFileSync(path.join(ROOT, 'logs', 'server.log'), line); } catch { /* logs are optional */ }
+  try { fs.appendFileSync(path.join(LOG_DIR, 'server.log'), line); } catch { /* logs are optional */ }
+}
+
+/** Append one recognition record (or failure) to logs/transcripts.jsonl, rotating at 4 MB. */
+function appendTranscript(entry) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    const info = fs.statSync(TRANSCRIPT_LOG, { throwIfNoEntry: false });
+    if (info && info.size > TRANSCRIPT_LOG_LIMIT) fs.renameSync(TRANSCRIPT_LOG, TRANSCRIPT_LOG + '.1');
+    fs.appendFileSync(TRANSCRIPT_LOG, JSON.stringify(entry) + '\n');
+  } catch { /* recognition log is best effort */ }
+}
+
+/** Identify the caller so the transcript log separates hotkey, CLI and API use. */
+function requestSource(req) {
+  return String(req.headers['x-voice-bridge-source'] || 'api').trim().slice(0, 32) || 'api';
 }
 
 function json(res, status, data, headers = {}) {
@@ -161,9 +184,15 @@ async function handleTranscribe(req, res, url, audioOverride) {
   }
   if (!audio || audio.length === 0) throw Object.assign(new Error('No audio received'), { statusCode: 400 });
 
-  const result = await transcriber.transcribe(audio, language === null ? config.language : language);
+  const effectiveLanguage = normalizeLanguage(language === null || language === undefined ? config.language : language);
+  const result = await transcriber.transcribe(audio, effectiveLanguage);
+  appendTranscript({
+    ts: new Date().toISOString(), source: requestSource(req), language: effectiveLanguage,
+    text: result.text, audioSeconds: result.audioSeconds, inferenceSeconds: result.inferenceSeconds,
+    sourceRate: result.sourceRate, channels: result.channels, bytes: audio.length,
+  });
   if (format === 'text' || format === 'plain') return text(res, 200, result.text);
-  if (format === 'verbose_json') return json(res, 200, { task: 'transcribe', language: normalizeLanguage(language || config.language), duration: result.audioSeconds, ...result });
+  if (format === 'verbose_json') return json(res, 200, { task: 'transcribe', language: effectiveLanguage, duration: result.audioSeconds, ...result });
   return json(res, 200, { text: result.text, ...result });
 }
 
@@ -206,6 +235,7 @@ const server = http.createServer((req, res) => {
   }).catch((error) => {
     const status = error.statusCode || 400;
     log(`ERROR ${req.method} ${url.pathname}: ${error.message}`);
+    appendTranscript({ ts: new Date().toISOString(), source: requestSource(req), error: error.message, status });
     if (!res.headersSent) json(res, status, { error: error.message });
     else res.end();
   });

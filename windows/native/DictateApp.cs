@@ -54,6 +54,13 @@ namespace VoiceBridge
     internal sealed class Config
     {
         public int Port = 17391;
+        public int Threads = 2;
+        public string ServerLanguage = "auto";
+        public bool Warm = true;
+        public long MaxBodyBytes = 16777216L;
+        public string Model = "";
+        public string Tokens = "";
+        public string Vad = "";
         public string PttKey = "RightAlt";
         public string Language = "auto";
         public double MinRecordSeconds = 0.35;
@@ -114,6 +121,13 @@ namespace VoiceBridge
                     IDictionary<string, object> hotkey = Section(json, "hotkey");
                     IDictionary<string, object> inject = Section(json, "inject");
                     config.Port = (int)Num(server, "port", 17391);
+                    config.Threads = (int)Num(server, "threads", 2);
+                    config.ServerLanguage = Str(server, "language", "auto");
+                    config.Warm = Bool(server, "warm", true);
+                    config.MaxBodyBytes = (long)Num(server, "maxBodyBytes", 16777216);
+                    config.Model = Str(server, "model", "");
+                    config.Tokens = Str(server, "tokens", "");
+                    config.Vad = Str(server, "vad", "");
                     config.PttKey = Str(hotkey, "pttKey", "RightAlt");
                     config.Language = Str(hotkey, "language", "auto");
                     config.MinRecordSeconds = Num(hotkey, "minRecordSeconds", 0.35);
@@ -131,6 +145,55 @@ namespace VoiceBridge
                 Log.Write("config load failed: " + error.Message);
             }
             return config;
+        }
+
+        /** Absolute path for a configured model file, relative to the project root when not absolute. */
+        public string ResolvePath(string value, string fallback)
+        {
+            string target = String.IsNullOrEmpty(value) ? fallback : value;
+            try { return Path.GetFullPath(Path.IsPathRooted(target) ? target : Path.Combine(Root, target)); }
+            catch { return target; }
+        }
+
+        public string ModelPath { get { return ResolvePath(Model, Path.Combine("models", "sensevoice-onnx", "model.int8.onnx")); } }
+        public string TokensPath { get { return ResolvePath(Tokens, Path.Combine("models", "sensevoice-onnx", "tokens.txt")); } }
+        public string VadPath { get { return ResolvePath(Vad, Path.Combine("models", "silero", "silero_vad.onnx")); } }
+
+        /** Rewrite config.json from the current values, keeping the documented schema. */
+        public void Save()
+        {
+            Dictionary<string, object> server = new Dictionary<string, object>();
+            server["port"] = Port;
+            server["threads"] = Threads;
+            server["language"] = ServerLanguage;
+            server["warm"] = Warm;
+            server["maxBodyBytes"] = MaxBodyBytes;
+            if (!String.IsNullOrEmpty(Model)) server["model"] = Model;
+            if (!String.IsNullOrEmpty(Tokens)) server["tokens"] = Tokens;
+            if (!String.IsNullOrEmpty(Vad)) server["vad"] = Vad;
+
+            Dictionary<string, object> hotkey = new Dictionary<string, object>();
+            hotkey["enabled"] = Enabled;
+            hotkey["pttKey"] = PttKey;
+            hotkey["language"] = Language;
+            hotkey["minRecordSeconds"] = MinRecordSeconds;
+            hotkey["maxRecordSeconds"] = MaxRecordSeconds;
+            hotkey["beep"] = Beep;
+            hotkey["overlay"] = Overlay;
+
+            Dictionary<string, object> inject = new Dictionary<string, object>();
+            inject["mode"] = InjectMode;
+            inject["restoreClipboard"] = RestoreClipboard;
+            inject["pasteDelayMs"] = PasteDelayMs;
+
+            Dictionary<string, object> document = new Dictionary<string, object>();
+            document["server"] = server;
+            document["hotkey"] = hotkey;
+            document["inject"] = inject;
+
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            string json = serializer.Serialize(document) + Environment.NewLine;
+            File.WriteAllText(Path.Combine(Root, "config.json"), json, new UTF8Encoding(false));
         }
     }
 
@@ -544,12 +607,13 @@ namespace VoiceBridge
     /// <summary>HTTP client for the local Voice Bridge transcription service.</summary>
     internal static class SpeechClient
     {
-        public static string Transcribe(Config config, byte[] wav)
+        public static string Transcribe(Config config, byte[] wav, string source)
         {
             string url = "http://127.0.0.1:" + config.Port + "/transcribe?language=" + Uri.EscapeDataString(config.Language);
             HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "POST";
             request.ContentType = "audio/wav";
+            request.Headers["X-Voice-Bridge-Source"] = source;
             request.Timeout = 60000;
             request.ReadWriteTimeout = 60000;
             request.Proxy = null;
@@ -716,6 +780,543 @@ namespace VoiceBridge
         }
     }
 
+    /// <summary>Restarts the transcription service only; the hotkey host keeps running.</summary>
+    internal static class ServiceControl
+    {
+        public static bool Restart(Config config, int timeoutSeconds)
+        {
+            string script = Path.Combine(config.Root, "windows", "restart-service.ps1");
+            if (!File.Exists(script)) throw new InvalidOperationException("restart-service.ps1 is missing: " + script);
+            ProcessStartInfo info = new ProcessStartInfo("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script + "\"");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.WorkingDirectory = config.Root;
+            using (Process process = Process.Start(info))
+            {
+                if (process == null) throw new InvalidOperationException("powershell.exe could not be started");
+                if (!process.WaitForExit(timeoutSeconds * 1000)) throw new InvalidOperationException("重启服务超时");
+            }
+            DateTime deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (Healthy(config.Port)) return true;
+                Thread.Sleep(300);
+            }
+            return false;
+        }
+
+        public static bool Healthy(int port)
+        {
+            try
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
+                request.Timeout = 2000;
+                request.Proxy = null;
+                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                {
+                    return (int)response.StatusCode == 200;
+                }
+            }
+            catch { return false; }
+        }
+    }
+
+    /// <summary>Edits config.json through a small window; hotkey settings apply immediately.</summary>
+    internal sealed class SettingsForm : Form
+    {
+        private static readonly string[] Languages = new string[] { "auto", "zh", "en", "ja", "ko", "yue" };
+        private static readonly string[] Keys = new string[] { "RightAlt", "LeftAlt", "Alt", "RightCtrl", "CapsLock", "F8", "F9", "F10" };
+        private static readonly string[] Modes = new string[] { "paste", "type" };
+
+        private readonly Config config;
+        private readonly Action onChange;
+        private readonly NumericUpDown portBox;
+        private readonly NumericUpDown threadBox;
+        private readonly ComboBox serverLangBox;
+        private readonly CheckBox warmBox;
+        private readonly ComboBox keyBox;
+        private readonly ComboBox langBox;
+        private readonly NumericUpDown minBox;
+        private readonly NumericUpDown maxBox;
+        private readonly CheckBox beepBox;
+        private readonly CheckBox overlayBox;
+        private readonly ComboBox modeBox;
+        private readonly CheckBox restoreBox;
+        private readonly NumericUpDown delayBox;
+        private readonly TextBox pathBox;
+        private readonly Button saveButton;
+        private readonly Button closeButton;
+        private readonly Label statusLabel;
+
+        public SettingsForm(Config config, Action onChange)
+        {
+            this.config = config;
+            this.onChange = onChange;
+
+            Text = "Voice Bridge 设置";
+            ClientSize = new Size(548, 556);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Microsoft YaHei UI", 9f);
+
+            GroupBox serverGroup = MakeGroup("识别服务", 12, 10, 524, 96);
+            serverGroup.Controls.Add(MakeLabel("端口", 12, 26));
+            portBox = MakeNumber(config.Port, 1024, 65535, 0, 80, 22, 80);
+            serverGroup.Controls.Add(portBox);
+            serverGroup.Controls.Add(MakeLabel("线程", 192, 26));
+            threadBox = MakeNumber(config.Threads, 1, 32, 0, 242, 22, 60);
+            serverGroup.Controls.Add(threadBox);
+            serverGroup.Controls.Add(MakeLabel("默认语言", 322, 26));
+            serverLangBox = MakeCombo(Languages, config.ServerLanguage, 390, 22, 118);
+            serverGroup.Controls.Add(serverLangBox);
+            warmBox = MakeCheck("启动时加载模型（首句更快）", 12, 56, 250);
+            warmBox.Checked = config.Warm;
+            serverGroup.Controls.Add(warmBox);
+            Button modelsButton = MakeButton("模型目录…", 412, 52, 100, 26);
+            modelsButton.Click += delegate { OpenModelsFolder(); };
+            serverGroup.Controls.Add(modelsButton);
+
+            GroupBox hotkeyGroup = MakeGroup("全局热键", 12, 116, 524, 150);
+            hotkeyGroup.Controls.Add(MakeLabel("按住说话键", 12, 28));
+            keyBox = MakeCombo(Keys, config.PttKey, 96, 24, 120);
+            hotkeyGroup.Controls.Add(keyBox);
+            hotkeyGroup.Controls.Add(MakeLabel("识别语言", 234, 28));
+            langBox = MakeCombo(Languages, config.Language, 306, 24, 110);
+            hotkeyGroup.Controls.Add(langBox);
+            hotkeyGroup.Controls.Add(MakeLabel("最短录音", 12, 64));
+            minBox = MakeNumber((decimal)config.MinRecordSeconds, 0.1m, 10m, 2, 92, 60, 70);
+            minBox.Increment = 0.05m;
+            hotkeyGroup.Controls.Add(minBox);
+            hotkeyGroup.Controls.Add(MakeLabel("秒", 168, 64));
+            hotkeyGroup.Controls.Add(MakeLabel("最长录音", 210, 64));
+            maxBox = MakeNumber((decimal)config.MaxRecordSeconds, 1m, 300m, 0, 290, 60, 70);
+            hotkeyGroup.Controls.Add(maxBox);
+            hotkeyGroup.Controls.Add(MakeLabel("秒", 366, 64));
+            beepBox = MakeCheck("开始/结束提示音", 12, 100, 140);
+            beepBox.Checked = config.Beep;
+            hotkeyGroup.Controls.Add(beepBox);
+            overlayBox = MakeCheck("底部悬浮提示条", 170, 100, 150);
+            overlayBox.Checked = config.Overlay;
+            hotkeyGroup.Controls.Add(overlayBox);
+            Label hint = MakeLabel("支持 RightAlt / LeftAlt / Alt / RightCtrl / CapsLock / F8-F10", 12, 126);
+            hint.ForeColor = Color.FromArgb(120, 120, 120);
+            hotkeyGroup.Controls.Add(hint);
+
+            GroupBox injectGroup = MakeGroup("文字输入", 12, 276, 524, 92);
+            injectGroup.Controls.Add(MakeLabel("方式", 12, 28));
+            modeBox = MakeCombo(Modes, config.InjectMode, 72, 24, 120);
+            injectGroup.Controls.Add(modeBox);
+            injectGroup.Controls.Add(MakeLabel("paste=剪贴板粘贴，type=逐字输入", 210, 28));
+            restoreBox = MakeCheck("粘贴后恢复原剪贴板", 12, 60, 190);
+            restoreBox.Checked = config.RestoreClipboard;
+            injectGroup.Controls.Add(restoreBox);
+            injectGroup.Controls.Add(MakeLabel("粘贴等待", 240, 60));
+            delayBox = MakeNumber(config.PasteDelayMs, 0, 3000, 0, 320, 56, 76);
+            delayBox.Increment = 20m;
+            injectGroup.Controls.Add(delayBox);
+            injectGroup.Controls.Add(MakeLabel("ms", 404, 60));
+
+            GroupBox modelGroup = MakeGroup("模型文件（仓库自带，只读）", 12, 378, 524, 120);
+            pathBox = new TextBox();
+            pathBox.Bounds = new Rectangle(12, 22, 500, 58);
+            pathBox.Multiline = true;
+            pathBox.ReadOnly = true;
+            pathBox.ScrollBars = ScrollBars.Vertical;
+            pathBox.Font = new Font("Consolas", 8.25f);
+            pathBox.Text = "speech: " + config.ModelPath + Environment.NewLine
+                + "tokens: " + config.TokensPath + Environment.NewLine
+                + "vad:    " + config.VadPath;
+            modelGroup.Controls.Add(pathBox);
+            Button chooseModels = MakeButton("打开模型目录", 12, 86, 120, 26);
+            chooseModels.Click += delegate { OpenModelsFolder(); };
+            modelGroup.Controls.Add(chooseModels);
+            Label modelsHint = MakeLabel("如需更换，直接编辑 config.json 的 model / tokens / vad。", 144, 92);
+            modelsHint.ForeColor = Color.FromArgb(120, 120, 120);
+            modelGroup.Controls.Add(modelsHint);
+
+            saveButton = MakeButton("保存并应用", 286, 510, 120, 34);
+            saveButton.Click += delegate { SaveAndApply(); };
+            closeButton = MakeButton("关闭", 418, 510, 118, 34);
+            closeButton.Click += delegate { Close(); };
+            statusLabel = MakeLabel("", 12, 518);
+            statusLabel.ForeColor = Color.FromArgb(90, 110, 140);
+            statusLabel.Width = 260;
+            statusLabel.AutoSize = false;
+
+            Controls.Add(serverGroup);
+            Controls.Add(hotkeyGroup);
+            Controls.Add(injectGroup);
+            Controls.Add(modelGroup);
+            Controls.Add(saveButton);
+            Controls.Add(closeButton);
+            Controls.Add(statusLabel);
+        }
+
+        private void OpenModelsFolder()
+        {
+            string directory = Path.GetDirectoryName(config.ModelPath);
+            try
+            {
+                if (!String.IsNullOrEmpty(directory) && Directory.Exists(directory))
+                    Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
+                else
+                    MessageBox.Show("模型目录不存在：" + directory, "模型", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            catch (Exception error) { MessageBox.Show("无法打开模型目录：" + error.Message, "模型", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        }
+
+        private void SaveAndApply()
+        {
+            if (minBox.Value >= maxBox.Value)
+            {
+                MessageBox.Show("最短录音时长必须小于最长录音时长。", "设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            int oldPort = config.Port;
+            int oldThreads = config.Threads;
+            string oldLanguage = config.ServerLanguage;
+            bool oldWarm = config.Warm;
+
+            config.Port = (int)portBox.Value;
+            config.Threads = (int)threadBox.Value;
+            config.ServerLanguage = Convert.ToString(serverLangBox.SelectedItem);
+            config.Warm = warmBox.Checked;
+            config.PttKey = Convert.ToString(keyBox.SelectedItem);
+            config.Language = Convert.ToString(langBox.SelectedItem);
+            config.MinRecordSeconds = (double)minBox.Value;
+            config.MaxRecordSeconds = (double)maxBox.Value;
+            config.Beep = beepBox.Checked;
+            config.Overlay = overlayBox.Checked;
+            config.InjectMode = Convert.ToString(modeBox.SelectedItem);
+            config.RestoreClipboard = restoreBox.Checked;
+            config.PasteDelayMs = (int)delayBox.Value;
+
+            try { config.Save(); }
+            catch (Exception error)
+            {
+                MessageBox.Show("写入 config.json 失败：" + error.Message, "设置", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            Log.Write("settings saved: port=" + config.Port + " key=" + config.PttKey + " lang=" + config.Language + " mode=" + config.InjectMode);
+            if (onChange != null) onChange();
+            statusLabel.Text = "已保存 · 热键设置立即生效";
+
+            bool serverChanged = oldPort != config.Port || oldThreads != config.Threads
+                || !String.Equals(oldLanguage, config.ServerLanguage, StringComparison.OrdinalIgnoreCase) || oldWarm != config.Warm;
+            if (!serverChanged) return;
+            if (MessageBox.Show("识别服务设置已修改，需要重启服务才能生效。现在重启吗？", "应用设置",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            {
+                RestartService();
+            }
+            else
+            {
+                statusLabel.Text = "已保存 · 服务设置将在下次启动时生效";
+            }
+        }
+
+        private void RestartService()
+        {
+            saveButton.Enabled = false;
+            closeButton.Enabled = false;
+            statusLabel.Text = "正在重启识别服务…";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string message;
+                try
+                {
+                    bool ready = ServiceControl.Restart(config, 60);
+                    message = ready ? "识别服务已重启（端口 " + config.Port + "）"
+                        : "识别服务未在 60 秒内就绪，请看 logs\\server.err.log";
+                }
+                catch (Exception error) { message = "重启失败：" + error.Message; }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        saveButton.Enabled = true;
+                        closeButton.Enabled = true;
+                        statusLabel.Text = message;
+                        Log.Write("service restart: " + message);
+                    });
+                }
+                catch { }
+            });
+        }
+
+        private static GroupBox MakeGroup(string title, int x, int y, int width, int height)
+        {
+            GroupBox group = new GroupBox();
+            group.Text = title;
+            group.Bounds = new Rectangle(x, y, width, height);
+            return group;
+        }
+
+        private static Label MakeLabel(string text, int x, int y)
+        {
+            Label label = new Label();
+            label.Text = text;
+            label.AutoSize = true;
+            label.Location = new Point(x, y);
+            return label;
+        }
+
+        private static CheckBox MakeCheck(string text, int x, int y, int width)
+        {
+            CheckBox box = new CheckBox();
+            box.Text = text;
+            box.Bounds = new Rectangle(x, y, width, 22);
+            return box;
+        }
+
+        private static Button MakeButton(string text, int x, int y, int width, int height)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.Bounds = new Rectangle(x, y, width, height);
+            return button;
+        }
+
+        private static NumericUpDown MakeNumber(decimal value, decimal minimum, decimal maximum, int decimals, int x, int y, int width)
+        {
+            NumericUpDown box = new NumericUpDown();
+            box.Bounds = new Rectangle(x, y, width, 24);
+            box.DecimalPlaces = decimals;
+            box.Minimum = minimum;
+            box.Maximum = maximum;
+            box.Value = Math.Min(Math.Max(value, minimum), maximum);
+            return box;
+        }
+
+        private static ComboBox MakeCombo(string[] items, string selected, int x, int y, int width)
+        {
+            ComboBox box = new ComboBox();
+            box.Bounds = new Rectangle(x, y, width, 24);
+            box.DropDownStyle = ComboBoxStyle.DropDownList;
+            foreach (string item in items) box.Items.Add(item);
+            int index = Array.IndexOf(items, selected);
+            if (index >= 0) box.SelectedIndex = index;
+            else
+            {
+                if (!String.IsNullOrEmpty(selected)) box.Items.Add(selected);
+                box.SelectedIndex = box.Items.Count - 1;
+            }
+            return box;
+        }
+    }
+
+    /// <summary>Reads logs/transcripts.jsonl written by the local service.</summary>
+    internal sealed class TranscriptForm : Form
+    {
+        private readonly Config config;
+        private readonly ListView list;
+        private readonly Label countLabel;
+        private readonly System.Windows.Forms.Timer refreshTimer;
+
+        public TranscriptForm(Config config)
+        {
+            this.config = config;
+
+            Text = "识别记录 — Voice Bridge";
+            ClientSize = new Size(780, 460);
+            MinimumSize = new Size(620, 320);
+            StartPosition = FormStartPosition.CenterScreen;
+            ShowInTaskbar = false;
+            Font = new Font("Microsoft YaHei UI", 9f);
+
+            Button refreshButton = MakeButton("刷新", 8, 8, 76, 28);
+            refreshButton.Click += delegate { Reload(); };
+            Button copyButton = MakeButton("复制选中", 92, 8, 92, 28);
+            copyButton.Click += delegate { CopySelected(); };
+            Button openButton = MakeButton("打开文件", 192, 8, 92, 28);
+            openButton.Click += delegate { OpenLogFile(); };
+            Button clearButton = MakeButton("清空记录", 292, 8, 92, 28);
+            clearButton.Click += delegate { ClearLog(); };
+            countLabel = new Label();
+            countLabel.Bounds = new Rectangle(400, 14, 372, 20);
+            countLabel.TextAlign = ContentAlignment.MiddleRight;
+            countLabel.ForeColor = Color.FromArgb(100, 110, 125);
+
+            list = new ListView();
+            list.Bounds = new Rectangle(8, 44, 764, 408);
+            list.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            list.View = View.Details;
+            list.FullRowSelect = true;
+            list.GridLines = true;
+            list.MultiSelect = true;
+            list.HideSelection = false;
+            list.Columns.Add("时间", 132, HorizontalAlignment.Left);
+            list.Columns.Add("来源", 66, HorizontalAlignment.Left);
+            list.Columns.Add("音频", 66, HorizontalAlignment.Right);
+            list.Columns.Add("推理", 66, HorizontalAlignment.Right);
+            list.Columns.Add("识别结果", 420, HorizontalAlignment.Left);
+            list.DoubleClick += delegate { CopySelected(); };
+
+            Controls.Add(refreshButton);
+            Controls.Add(copyButton);
+            Controls.Add(openButton);
+            Controls.Add(clearButton);
+            Controls.Add(countLabel);
+            Controls.Add(list);
+
+            refreshTimer = new System.Windows.Forms.Timer();
+            refreshTimer.Interval = 10000;
+            refreshTimer.Tick += delegate
+            {
+                if (Visible && !list.Focused) Reload();
+            };
+            refreshTimer.Start();
+
+            Reload();
+        }
+
+        private string LogPath { get { return Path.Combine(config.Root, "logs", "transcripts.jsonl"); } }
+
+        /// <summary>Rows currently displayed; used by the --uicheck smoke test.</summary>
+        public int RowCount { get { return list.Items.Count; } }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            refreshTimer.Stop();
+            base.OnFormClosed(e);
+        }
+
+        private void Reload()
+        {
+            list.BeginUpdate();
+            list.Items.Clear();
+            int total = 0;
+            int shown = 0;
+            try
+            {
+                string file = LogPath;
+                if (File.Exists(file))
+                {
+                    string[] lines = File.ReadAllLines(file, Encoding.UTF8);
+                    total = lines.Length;
+                    JavaScriptSerializer serializer = new JavaScriptSerializer();
+                    for (int i = lines.Length - 1; i >= 0 && shown < 500; i--)
+                    {
+                        string line = lines[i].Trim();
+                        if (line.Length == 0) continue;
+                        Dictionary<string, object> record = null;
+                        try { record = serializer.DeserializeObject(line) as Dictionary<string, object>; }
+                        catch { continue; }
+                        if (record == null) continue;
+                        string text = Str(record, "text");
+                        string error = Str(record, "error");
+                        double audio = Num(record, "audioSeconds");
+                        double inference = Num(record, "inferenceSeconds");
+                        ListViewItem item = new ListViewItem(FormatTime(Str(record, "ts")));
+                        item.SubItems.Add(Str(record, "source"));
+                        item.SubItems.Add(audio > 0 ? audio.ToString("F2") + " s" : "-");
+                        item.SubItems.Add(inference > 0 ? inference.ToString("F2") + " s" : "-");
+                        item.SubItems.Add(error.Length > 0 ? "[错误] " + error : (text.Length == 0 ? "(空)" : text));
+                        item.Tag = text.Length > 0 ? text : error;
+                        if (error.Length > 0) item.ForeColor = Color.FromArgb(190, 60, 60);
+                        list.Items.Add(item);
+                        shown++;
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                Log.Write("transcript view failed: " + error.Message);
+            }
+            list.EndUpdate();
+            countLabel.Text = "共 " + total + " 条记录 · 显示最近 " + shown + " 条";
+        }
+
+        private void CopySelected()
+        {
+            List<string> texts = new List<string>();
+            foreach (ListViewItem item in list.SelectedItems)
+            {
+                string value = Convert.ToString(item.Tag);
+                if (!String.IsNullOrEmpty(value)) texts.Add(value);
+            }
+            if (texts.Count == 0) return;
+            CopyText(String.Join(Environment.NewLine, texts.ToArray()));
+        }
+
+        private static void CopyText(string text)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                try { Clipboard.SetText(text, TextDataFormat.UnicodeText); return; }
+                catch { Thread.Sleep(60); }
+            }
+        }
+
+        private void OpenLogFile()
+        {
+            try
+            {
+                if (!File.Exists(LogPath))
+                {
+                    MessageBox.Show("还没有识别记录。", "识别记录", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                Process.Start(new ProcessStartInfo(LogPath) { UseShellExecute = true });
+            }
+            catch (Exception error) { MessageBox.Show("无法打开日志：" + error.Message, "识别记录", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        }
+
+        private void ClearLog()
+        {
+            if (MessageBox.Show("清空全部识别记录？此操作不可恢复。", "清空记录",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            try
+            {
+                if (File.Exists(LogPath)) File.Delete(LogPath);
+                if (File.Exists(LogPath + ".1")) File.Delete(LogPath + ".1");
+                Log.Write("transcripts cleared");
+            }
+            catch (Exception error) { MessageBox.Show("清空失败：" + error.Message, "识别记录", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            Reload();
+        }
+
+        private static string FormatTime(string value)
+        {
+            DateTime parsed;
+            if (DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind, out parsed))
+                return parsed.ToLocalTime().ToString("MM-dd HH:mm:ss");
+            return value;
+        }
+
+        private static string Str(Dictionary<string, object> record, string key)
+        {
+            object value;
+            if (record != null && record.TryGetValue(key, out value) && value != null) return Convert.ToString(value);
+            return "";
+        }
+
+        private static double Num(Dictionary<string, object> record, string key)
+        {
+            object value;
+            if (record != null && record.TryGetValue(key, out value) && value != null)
+            {
+                double parsed;
+                if (double.TryParse(Convert.ToString(value), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out parsed)) return parsed;
+            }
+            return 0;
+        }
+
+        private static Button MakeButton(string text, int x, int y, int width, int height)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.Bounds = new Rectangle(x, y, width, height);
+            return button;
+        }
+    }
+
     internal sealed class TrayApp : ApplicationContext
     {
         private readonly Config config;
@@ -752,7 +1353,11 @@ namespace VoiceBridge
             stateItem.Enabled = false;
             toggleItem = new ToolStripMenuItem("暂停热键");
             toggleItem.Click += delegate { SetEnabled(!enabled); };
-            ToolStripMenuItem configItem = new ToolStripMenuItem("打开配置");
+            ToolStripMenuItem settingsItem = new ToolStripMenuItem("设置…");
+            settingsItem.Click += delegate { OpenSettings(); };
+            ToolStripMenuItem recordsItem = new ToolStripMenuItem("识别记录…");
+            recordsItem.Click += delegate { OpenTranscripts(); };
+            ToolStripMenuItem configItem = new ToolStripMenuItem("打开配置文件");
             configItem.Click += delegate { OpenPath(Path.Combine(config.Root, "config.json")); };
             ToolStripMenuItem logItem = new ToolStripMenuItem("打开日志");
             logItem.Click += delegate { OpenPath(Path.Combine(config.Root, "logs", "dictate.log")); };
@@ -763,6 +1368,9 @@ namespace VoiceBridge
             menu.Items.Add(stateItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(toggleItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(settingsItem);
+            menu.Items.Add(recordsItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(configItem);
             menu.Items.Add(logItem);
@@ -796,8 +1404,25 @@ namespace VoiceBridge
             }
 
             SetEnabled(enabled);
-            tray.ShowBalloonTip(2500, "语音输入已就绪", "按住 右 Alt 说话，松开后自动输入到当前窗口。", ToolTipIcon.Info);
+            tray.ShowBalloonTip(2500, "语音输入已就绪", "按住 " + KeyLabel(config.PttKey) + " 说话，松开后自动输入到当前窗口。", ToolTipIcon.Info);
             ThreadPool.QueueUserWorkItem(delegate { ProbeServer(); });
+        }
+
+        private void OpenSettings()
+        {
+            using (SettingsForm form = new SettingsForm(config, RefreshTrayText))
+            {
+                form.ShowDialog();
+            }
+            RefreshTrayText();
+        }
+
+        private void OpenTranscripts()
+        {
+            using (TranscriptForm form = new TranscriptForm(config))
+            {
+                form.ShowDialog();
+            }
         }
 
         private void ProbeServer()
@@ -826,9 +1451,28 @@ namespace VoiceBridge
         {
             enabled = value;
             toggleItem.Text = value ? "暂停热键" : "恢复热键";
-            tray.Text = value ? "语音输入 · 右 Alt 按住说话" : "语音输入 · 已暂停";
-            stateItem.Text = value ? "按住 右 Alt 说话，松开输入" : "热键已暂停（双击托盘恢复）";
+            RefreshTrayText();
             Log.Write("hotkey " + (value ? "enabled" : "paused"));
+        }
+
+        private void RefreshTrayText()
+        {
+            string label = KeyLabel(config.PttKey);
+            tray.Text = enabled ? "语音输入 · " + label + " 按住说话" : "语音输入 · 已暂停";
+            stateItem.Text = enabled ? "按住 " + label + " 说话，松开输入" : "热键已暂停（双击托盘恢复）";
+        }
+
+        private static string KeyLabel(string key)
+        {
+            string value = String.IsNullOrEmpty(key) ? "RightAlt" : key.Trim();
+            string lower = value.ToLowerInvariant();
+            if (lower == "rightalt" || lower == "ralt") return "右 Alt";
+            if (lower == "leftalt" || lower == "lalt") return "左 Alt";
+            if (lower == "alt") return "Alt";
+            if (lower == "rightctrl") return "右 Ctrl";
+            if (lower == "capslock") return "CapsLock";
+            if (lower.Length == 2 && lower[0] == 'f') return lower.ToUpperInvariant();
+            return value.ToUpperInvariant();
         }
 
         private bool IsPttKey(uint vk)
@@ -944,7 +1588,7 @@ namespace VoiceBridge
             string error = null;
             try
             {
-                text = SpeechClient.Transcribe(config, wav);
+                text = SpeechClient.Transcribe(config, wav, "hotkey");
                 Log.Write("transcribe ok in " + seconds.ToString("F2") + "s audio");
             }
             catch (Exception ex)
@@ -1106,6 +1750,16 @@ namespace VoiceBridge
                 DictateFile(root, args[1]);
                 return;
             }
+            if (args.Length > 0 && args[0] == "--uicheck")
+            {
+                UiCheck(root);
+                return;
+            }
+            if (args.Length > 1 && args[0] == "--shot")
+            {
+                CaptureWindows(root, args[1]);
+                return;
+            }
 
             bool created;
             using (Mutex mutex = new Mutex(true, "Global\\VoiceBridgeDictate", out created))
@@ -1164,7 +1818,7 @@ namespace VoiceBridge
             byte[] wav = File.ReadAllBytes(file);
             Console.WriteLine("transcribing " + file + " (" + wav.Length + " bytes)");
             Thread.Sleep(500);
-            string text = SpeechClient.Transcribe(config, wav);
+            string text = SpeechClient.Transcribe(config, wav, "file");
             Console.WriteLine("text: " + text);
             string trimmed = (text ?? string.Empty).Trim();
             if (trimmed.Length == 0)
@@ -1174,6 +1828,90 @@ namespace VoiceBridge
             }
             Injector.PasteText(trimmed, config.RestoreClipboard, config.PasteDelayMs);
             Console.WriteLine("injected " + trimmed.Length + " chars");
+        }
+
+        /// <summary>Show each window briefly and save a PNG of it; used for documentation.</summary>
+        private static void CaptureWindows(string root, string outDir)
+        {
+            try
+            {
+                Directory.CreateDirectory(outDir);
+                Config config = Config.Load(root);
+                Capture(new SettingsForm(config, null), Path.Combine(outDir, "settings.png"));
+                Capture(new TranscriptForm(config), Path.Combine(outDir, "records.png"));
+                Log.Write("shot: wrote png files to " + outDir);
+            }
+            catch (Exception error)
+            {
+                Log.Write("shot failed: " + error);
+            }
+        }
+
+        private static void Capture(Form form, string file)
+        {
+            try
+            {
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(80, 80);
+                form.TopMost = true;
+                form.Show();
+                Application.DoEvents();
+                Thread.Sleep(500);
+                Application.DoEvents();
+                // Render the window itself instead of copying screen pixels, so overlapping
+                // windows and desktop repaints never leak into the documentation image.
+                Rectangle bounds = new Rectangle(0, 0, form.Width, form.Height);
+                using (Bitmap bitmap = new Bitmap(form.Width, form.Height))
+                {
+                    form.DrawToBitmap(bitmap, bounds);
+                    bitmap.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+                }
+                Log.Write("shot: captured " + form.Text + " -> " + file);
+            }
+            finally
+            {
+                try { form.Close(); } catch { }
+                form.Dispose();
+            }
+        }
+
+        /// <summary>Smoke test: build both windows and round-trip a copy of config.json.</summary>
+        private static void UiCheck(string root)
+        {
+            try
+            {
+                Config config = Config.Load(root);
+                using (SettingsForm settings = new SettingsForm(config, null))
+                {
+                    settings.CreateControl();
+                    Log.Write("uicheck: settings window " + settings.Width + "x" + settings.Height);
+                }
+                using (TranscriptForm records = new TranscriptForm(config))
+                {
+                    records.CreateControl();
+                    Log.Write("uicheck: transcript window " + records.Width + "x" + records.Height + ", rows=" + records.RowCount);
+                }
+
+                string temp = Path.Combine(Path.GetTempPath(), "voice-bridge-uicheck-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(temp);
+                File.Copy(Path.Combine(root, "config.json"), Path.Combine(temp, "config.json"), true);
+                Config copy = Config.Load(temp);
+                copy.Port = 18000;
+                copy.PttKey = "F9";
+                copy.MinRecordSeconds = 0.5;
+                copy.Save();
+                Config reloaded = Config.Load(temp);
+                bool roundTrip = reloaded.Port == 18000 && reloaded.PttKey == "F9"
+                    && Math.Abs(reloaded.MinRecordSeconds - 0.5) < 0.001;
+                Log.Write("uicheck: config round trip " + (roundTrip ? "ok" : "FAILED")
+                    + " (port=" + reloaded.Port + " key=" + reloaded.PttKey + " min=" + reloaded.MinRecordSeconds.ToString("F2") + ")");
+                Directory.Delete(temp, true);
+                Log.Write("uicheck: done");
+            }
+            catch (Exception error)
+            {
+                Log.Write("uicheck failed: " + error);
+            }
         }
 
         private static void RecordToFile(string root, string[] args)
