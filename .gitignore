@@ -6,3 +6,7 @@ server.pid
 # test recordings (keep samples/)
 /test-*.wav
 /recording.wav
+
+# model binaries are published as GitHub release assets, not git objects
+# (restore with windows\fetch-models.ps1 — see README)
+/models/
