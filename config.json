@@ -1,0 +1,26 @@
+{
+  "server": {
+    "port": 17391,
+    "threads": 2,
+    "language": "auto",
+    "warm": true,
+    "maxBodyBytes": 16777216,
+    "model": "C:\\Users\\Administrator\\.dsh\\speech-to-text\\sensevoice\\models\\sensevoice-onnx\\model.int8.onnx",
+    "tokens": "C:\\Users\\Administrator\\.dsh\\speech-to-text\\sensevoice\\models\\sensevoice-onnx\\tokens.txt",
+    "vad": "C:\\Users\\Administrator\\.dsh\\speech-to-text\\sensevoice\\models\\silero\\silero_vad.onnx"
+  },
+  "hotkey": {
+    "enabled": true,
+    "pttKey": "RightAlt",
+    "language": "auto",
+    "minRecordSeconds": 0.35,
+    "maxRecordSeconds": 120,
+    "beep": true,
+    "overlay": true
+  },
+  "inject": {
+    "mode": "paste",
+    "restoreClipboard": true,
+    "pasteDelayMs": 220
+  }
+}

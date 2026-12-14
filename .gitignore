@@ -1,0 +1,8 @@
+# runtime state
+logs/
+server.pid
+*.tmp
+
+# test recordings (keep samples/)
+/test-*.wav
+/recording.wav
